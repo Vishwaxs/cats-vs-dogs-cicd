@@ -1,0 +1,97 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cats-dogs-ci
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-ci
+  namespace: cats-dogs-ci
+  labels:
+    app: redis-ci
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis-ci
+  template:
+    metadata:
+      labels:
+        app: redis-ci
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          ports:
+            - name: redis
+              containerPort: 6379
+          readinessProbe:
+            tcpSocket:
+              port: redis
+            initialDelaySeconds: 2
+            periodSeconds: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: cats-dogs-ci
+spec:
+  selector:
+    app: redis-ci
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vote-ci
+  namespace: cats-dogs-ci
+  labels:
+    app: vote-ci
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vote-ci
+  template:
+    metadata:
+      labels:
+        app: vote-ci
+    spec:
+      containers:
+        - name: vote
+          image: IMAGE_PLACEHOLDER
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vote-ci
+  namespace: cats-dogs-ci
+spec:
+  selector:
+    app: vote-ci
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

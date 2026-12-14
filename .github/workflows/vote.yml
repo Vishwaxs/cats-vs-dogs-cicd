@@ -1,17 +1,22 @@
 name: Cats vs Dogs CI and deployment
-on: push
+
+on:
+  push:
+
 permissions:
   contents: read
+
 env:
   IMAGE_REPOSITORY: docker.io/vishwaxs/cats-vs-dogs-cicd
+
 jobs:
-  build-test-publish:
+  build:
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.image.outputs.reference }}
     steps:
       - uses: actions/checkout@v4
-      - name: Build the application and image
+      - name: Build the release image
         id: image
         shell: bash
         run: |
@@ -19,44 +24,110 @@ jobs:
           version="sha-${GITHUB_SHA:0:12}"
           reference="$IMAGE_REPOSITORY:$version"
           docker build --target final --build-arg "APP_VERSION=$version" -t "$reference" vote
+          docker save --output image.tar "$reference"
           printf 'reference=%s\n' "$reference" >> "$GITHUB_OUTPUT"
-      - name: Test voting, release health and Redis write
-        env:
-          IMAGE: ${{ steps.image.outputs.reference }}
+      - name: Store the exact image for test and publish jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: q2a-image-${{ github.sha }}
+          path: image.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+    steps:
+      - name: Download the built image
+        uses: actions/download-artifact@v4
+        with:
+          name: q2a-image-${{ github.sha }}
+          path: image
+      - name: Load the exact image from build
+        run: docker load --input image/image.tar
+      - name: Run voting, health and Redis-write unit tests
         run: docker run --rm --entrypoint python "$IMAGE" -m unittest -v test_vote
+      - name: Smoke-test the running application container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --detach --name vote-smoke --publish 127.0.0.1:18080:80 "$IMAGE"
+          health="$(curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 2 http://127.0.0.1:18080/healthz)"
+          printf '%s\n' "$health"
+          printf '%s' "$health" | python -c 'import json,sys; value=json.load(sys.stdin); assert value.get("status")=="ready"; assert value.get("version")==sys.argv[1], value' "${IMAGE##*:}"
+          curl --fail --silent --show-error http://127.0.0.1:18080/ | grep -E 'Cats|Dogs'
+      - name: Remove smoke-test container
+        if: always()
+        run: docker rm --force vote-smoke || true
+
+  push:
+    if: github.ref == 'refs/heads/main'
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+    steps:
+      - name: Download the tested image
+        uses: actions/download-artifact@v4
+        with:
+          name: q2a-image-${{ github.sha }}
+          path: image
+      - name: Load the exact tested image
+        run: docker load --input image/image.tar
       - name: Authenticate to Docker Hub
-        if: github.ref == 'refs/heads/main'
         uses: docker/login-action@v3
         with:
           username: vishwaxs
           password: ${{ secrets.DOCKERHUB_ACCESS }}
-      - name: Push tested image
-        if: github.ref == 'refs/heads/main'
-        env:
-          IMAGE: ${{ steps.image.outputs.reference }}
+      - name: Publish the tested image
         run: docker push "$IMAGE"
+
   deploy:
     if: github.ref == 'refs/heads/main'
-    needs: build-test-publish
-    runs-on: [self-hosted, Windows, ete-docker-desktop]
-    concurrency:
-      group: ete-cats-dogs
-      cancel-in-progress: false
+    needs: [build, push]
+    runs-on: [self-hosted, ete-docker-desktop]
     env:
-      IMAGE: ${{ needs.build-test-publish.outputs.image }}
+      IMAGE: ${{ needs.build.outputs.image }}
     steps:
-      - name: Roll out release to Docker Desktop Kubernetes
+      - uses: actions/checkout@v4
+      - name: Deploy an isolated release to Docker Desktop Kubernetes
         shell: powershell
         run: |
-          if ($env:IMAGE -notmatch '^docker\.io/vishwaxs/cats-vs-dogs-cicd:sha-[0-9a-f]{12}$') { throw "Unexpected image reference" }
-          kubectl --context docker-desktop -n cats-dogs set image deployment/vote "vote=$env:IMAGE"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          kubectl --context docker-desktop -n cats-dogs rollout status deployment/vote --timeout=150s
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          kubectl --context docker-desktop -n cats-dogs get deployment/vote -o wide
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $running = kubectl --context docker-desktop -n cats-dogs exec deployment/vote -- curl -fsS http://127.0.0.1/healthz
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $health = $running | ConvertFrom-Json
-          if ($health.status -ne 'ready' -or $health.version -ne ($env:IMAGE -split ':')[-1]) { throw "Release verification failed" }
-          $running
+          $ErrorActionPreference = 'Stop'
+          $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          $env:PATH = "$machinePath;$userPath;$env:PATH"
+
+          if ($env:IMAGE -notmatch '^docker\.io/vishwaxs/cats-vs-dogs-cicd:sha-[0-9a-f]{12}$') {
+            throw 'Unexpected image reference'
+          }
+
+          $manifestPath = Join-Path $env:RUNNER_TEMP 'cats-dogs-ci.yaml'
+          $manifest = Get-Content -Raw -LiteralPath 'k8s/vote-ci.yaml.template'
+          $manifest = $manifest.Replace('IMAGE_PLACEHOLDER', $env:IMAGE)
+          [IO.File]::WriteAllText($manifestPath, $manifest, [Text.Encoding]::ASCII)
+
+          kubectl --context docker-desktop apply -f $manifestPath
+          if ($LASTEXITCODE -ne 0) { throw 'kubectl apply failed' }
+
+          kubectl --context docker-desktop -n cats-dogs-ci rollout status deployment/redis-ci --timeout=150s
+          if ($LASTEXITCODE -ne 0) { throw 'Redis rollout failed' }
+          kubectl --context docker-desktop -n cats-dogs-ci rollout status deployment/vote-ci --timeout=180s
+          if ($LASTEXITCODE -ne 0) { throw 'vote-ci rollout failed' }
+
+          kubectl --context docker-desktop -n cats-dogs-ci get deployment vote-ci -o wide
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read vote-ci deployment' }
+          kubectl --context docker-desktop -n cats-dogs-ci get service vote-ci -o wide
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read vote-ci service' }
+
+          $deployedImage = kubectl --context docker-desktop -n cats-dogs-ci get deployment vote-ci -o jsonpath='{.spec.template.spec.containers[0].image}'
+          if ($LASTEXITCODE -ne 0 -or $deployedImage -ne $env:IMAGE) { throw 'The deployment image does not match the published image' }
+
+          $healthJson = kubectl --context docker-desktop -n cats-dogs-ci exec deployment/vote-ci -- curl -fsS http://127.0.0.1/healthz
+          if ($LASTEXITCODE -ne 0) { throw 'Application health check failed' }
+          $health = $healthJson | ConvertFrom-Json
+          $expectedVersion = ($env:IMAGE -split ':')[-1]
+          if ($health.status -ne 'ready' -or $health.version -ne $expectedVersion) { throw 'Release version health check failed' }
+          $healthJson
